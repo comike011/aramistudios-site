@@ -40,5 +40,6 @@
 
 **If you are already on a branch in the main checkout,** stop. Commit any work to that
 branch first, run `git checkout main`, then
-`git worktree add .claude/worktrees/<name> <that-branch>`. Do not use `git branch -m`
+`git worktree add .claude/worktrees/af-12+slug af-12/slug`: the directory is the branch
+name with `/` as `+`, and the launcher and teardown refuse any other. Do not use `git branch -m`
 to recover: with one argument, it renames whichever branch is checked out.

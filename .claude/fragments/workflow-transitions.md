@@ -5,9 +5,15 @@
 
 ## Workflow transitions
 
-Work in App Factory runs in three stages, **one stage per session**:
+Work in App Factory runs in four stages, **one stage per session**:
 
-> `/af-plan <issue>` → `/af-execute <issue>` → `/af-settle <pr>`
+> `/af-plan <issue>` → `/af-execute <issue>` → `/af-settle <pr>` → `/af-qa <issue>`
+
+**Calling the launcher.** Run `af_launch.sh` as the whole command: nothing chained
+before or after it, no pipe, no `; echo $?`. On a third-party profile it runs outside the
+sandbox only when it is called bare. On a Claude model, run it with the sandbox disabled,
+because inside it `claude --bg` cannot write `~/.claude/jobs`. The same goes for `gh` and
+`git push`.
 
 An *issue* is a GitHub issue number in the **current app's repo** (`comike011/<app>`).
 Numbers repeat across apps, so an issue number means nothing without the repo it
@@ -16,10 +22,41 @@ carries the app (`<app>-<n>-PLAN`).
 
 Issue state is kept by GitHub, not by hand. Look an issue up with
 `gh issue view <n> --json title,body,labels,comments`: that is one call, with no subagent and
-no MCP. The PR body says `Closes #<n>`, so the merge closes the issue. There is no
-status board to move and no transition to run.
+no MCP. The PR body says `Refs #<n>`, **never `Closes`**, because the QA stage closes the
+issue once the change is checked. There is no status board to move.
 
-**On work started: pick the ceremony tier before anything else.** The tier decides
+**On work started: the blocker gate, then the ceremony tier, before anything else.**
+
+**The blocker gate runs first, before the tier questions.** An issue built on work that
+is not on `main` yet cannot be planned honestly, because its plan describes code that
+does not exist. Two checks, and either one failing stops the stage:
+
+1. **Open blockers.** Read GitHub's own dependency list and any `Blocked by: #<n>` line
+   in the issue body:
+   `gh api repos/comike011/<app>/issues/<n>/dependencies/blocked_by --jq '.[] | "\(.html_url) \(.state)"'`.
+   Every blocker must be **closed**. A merged blocker stays open until its QA closes it.
+   That is intended (plan on work that is live), so say so in the stop line.
+2. **Consumed things missing from `main`.** This is the backstop for links nobody
+   created. List the models, columns, endpoints, types, content formats and settings the
+   issue says it extends or uses, not the ones it creates. After `git fetch origin`,
+   check each with `git grep -n <name> origin/main` in the repo that owns it.
+
+On a failure: no tier, no worktree, no brief, no launch. Then:
+
+- Find the open issue that creates each missing thing. If none does, say so: the start
+  is a new issue.
+- Record a missing link: `gh api -X POST repos/comike011/<app>/issues/<n>/dependencies/blocked_by
+  -F issue_id=<the blocker's id>`, where the id is `gh api repos/…/issues/<m> --jq .id`,
+  not the issue number. Read the list back. If the call is refused, do not retry it. Put
+  the link in the report.
+- Follow the blockers up to one that has none of its own and passes check 2.
+- Report the chain with states, and end with `Start: <issue url> — ~/Sites/app-factory/factory/scripts/af_launch.sh plan <app> <m>`.
+  Launch nothing until the user confirms.
+
+Proceed past a failed gate only when the user names the blocker and says to. Record the
+override in the plan's *Risks* line, the brief and the PR body.
+
+**Then the tier.** It decides
 whether the spec and plan triggers below fire at all. Ask four questions and state the
 answer in one line ("Tier 0: the issue specifies the change verbatim, no persisted-data
 change"). Any **yes** means full ceremony (Tier 2).
@@ -57,19 +94,40 @@ Rules that keep this honest:
 `~/Sites/app-factory/factory/specs/<app>/` for prior designs on the same surface. A
 Tier 1 task list stays in the session until the brief makes it durable.
 
+- **A Tier 2 spec opens with a `## Review summary`, and that is the part the user
+  reads.** About 25 lines at most: **Goal** (one line), **Approach** (at most three
+  bullets), **Decisions** (one line each, the choice and why, which become the brief's
+  *Deliberate decisions*), **Risks / open questions** ("none" is valid), **Out of
+  scope** and **Touches**. Everything below it is for the execute session and stays as
+  detailed as `superpowers:writing-plans` asks, because that stage often runs on a
+  weaker model that needs exact steps.
+- **Present the Review summary (Tier 2) or the task list (Tier 1) plus the launch
+  line**, with a link to the doc. Never paste the doc.
+- **A plan with nothing to decide is auto-approved: present it and keep going.** Waiting
+  for "approved" with no choice on the table only costs time. Every one of these must
+  hold:
+  1. The tier is 0 or 1, or it is Tier 2 with an empty **Decisions** list.
+  2. **Risks / open questions** is "none", and no clarifying question about approach was
+     asked.
+  3. The blocker gate passed on its own, with no override.
+  4. The derived *Model profile* is not `default`. Spending Opus on execute is the
+     user's call. If the issue carries a `Recommended model:` line, the profile matches
+     it.
+
+  Still print what you would have presented, prefixed `Auto-approved (no decisions):`,
+  then go straight to the worktree, the brief and the launch. Auto-approval never
+  replaces the local spec review.
+
 **On spec written (`factory/specs/<app>/YYYY-MM-DD-<slug>.md`).** The spec is reviewed
 **locally, before it is committed**, and that review is its only feedback point.
 
-1. **Ask which review path. This is blocking, and do not choose for the user.** Use
-   `AskUserQuestion` with two options:
-   - **Walkthrough**: present the spec section by section, and for each one apply
-     `~/Sites/app-factory/factory/rubrics/spec-review-rubric.md`, state your findings,
-     and take the user's call before moving on.
-   - **Auto-apply**: run the rubric without the walkthrough, apply its findings to the
-     doc, and report what changed as one short list.
-   - If the originating request already said which way ("just draft the spec", "skip
-     the review", "auto-apply"), that **is** the answer. Honor it and do not ask.
-2. **Finish that path before committing.** Whatever the review surfaces is applied
+1. **Review the doc and auto-apply the findings, with no question.** Apply `~/Sites/app-factory/factory/rubrics/spec-review-rubric.md`. Fix what
+   it finds directly in the doc, and report what changed as one short list. There is one
+   review path, so do not ask which. (An earlier version of this rule asked between a
+   walkthrough and auto-apply. Disregard it.) The only exception is an in-prompt skip
+   ("just draft it", "skip the review"), and then the commit message says the review was
+   skipped.
+2. **Finish the review before committing.** Whatever the review surfaces is applied
    first. There is no second pass later.
 3. **Commit the spec straight to `factory` `main` and push.** Do not open a PR. The
    commit is the audit record. If the review was skipped, the commit message says so
@@ -113,7 +171,7 @@ background session, which this session starts itself.
    ~/Sites/app-factory/factory/scripts/af_launch.sh execute <n>
 
    ## Model profile — which model this stage runs on, and why
-   <default | profile name> — <the rubric rule that fired>
+   <deepseek | zai | moonshot | sonnet | default> — <the rubric rule that fired>
 
    ## Prerequisites — what must be true on this machine before a build
    - <Xcode version, simulator runtime, Node/Ruby version, running services, secrets>
@@ -130,7 +188,7 @@ background session, which this session starts itself.
    - <decision> — chosen because <reason>. Do NOT re-litigate.
 
    ## Review path
-   - <auto | skip-everything | unset — unset means execute asks>
+   - <auto | skip-everything — unset means auto>
    ## Security review
    - <run | skip | unset — unset means execute runs the gate>
 
@@ -158,8 +216,7 @@ background session, which this session starts itself.
    use the worktree's own `.git/worktrees/<name>/info/exclude`, which git never reads,
    and never the app's tracked `.gitignore`.
 4. **Do not implement here.**
-5. **Start the execute stage, then stop,** with the sandbox disabled (inside it,
-   `claude --bg` cannot write `~/.claude/jobs`):
+5. **Start the execute stage, then stop:**
 
    ```sh
    ~/Sites/app-factory/factory/scripts/af_launch.sh execute <n>
@@ -176,11 +233,10 @@ background session, which this session starts itself.
   and the result of the app's build and test commands.
 - If a test is failing or the build was not run, do **not** proceed
   (`superpowers:verification-before-completion`).
-- **Ask which review path. This is blocking**, unless the brief pre-set it or the request
-  already said:
-  - **Auto-apply**: run `/code-review` on the branch diff, apply the clear blocking
-    and important findings, and note them in the PR body.
-  - **Skip everything**: skip both the code review and the security review.
+- **Review the code and auto-apply, with no question.** Run `/code-review medium` on the
+  branch diff, apply the clear blocking and important findings, and list them in the PR
+  body. Only `skip-everything` in the brief or the prompt skips it, and that skips the
+  security review too.
 - **Security review before push. This gate is blocking.** Run `/security-review` on the
   branch diff. A clean result advances with no report. A High or Medium finding is a
   hard stop: fix it or triage it as a false positive in one line, then re-run. A Low
@@ -188,7 +244,7 @@ background session, which this session starts itself.
   and the PR body notes the skip.
 - Then proceed with no confirmation: push the branch, then open a **regular, non-draft**
   PR with `gh pr create --assignee @me`. The body carries the tier line,
-  `Closes #<n>`, and any review or security notes.
+  `Refs #<n>`, and any review or security notes.
 
 **On PR opened.** The open PR **ends the implementing session**.
 
@@ -228,11 +284,11 @@ background session, which this session starts itself.
 2. **Verify the exclude** with `git check-ignore -v .claude/briefs/`. Do not append it
    here. A non-zero exit means the plan stage's exclude never took, so stop.
 3. **Do not settle here.**
-4. **Start the settle stage, then stop** (sandbox disabled):
+4. **Start the settle stage, then stop:**
    `~/Sites/app-factory/factory/scripts/af_launch.sh settle <n> --pr <p>`. Report the
    PR URL and the `<id> <name>` line. On a non-zero exit, relay the output verbatim and
    stop. For untracked (`no-issue/…`) work there is no issue number to launch with, so
-   print `cd <worktree> && claude --add-dir <repo root> --permission-mode auto "/af-settle <p>"`
+   print `cd <worktree> && claude --model opus --add-dir <repo root> --permission-mode auto -- "/af-settle <p>"`
    for the user and stop.
 
 **On settle session started (`/af-settle <pr>`).** This session inherits none of the
@@ -246,7 +302,7 @@ KEY=$(basename "$(git rev-parse --show-toplevel)")
 ```
 
 A worktree sits three levels below the repo root, so never count `..` to reach the root.
-Once the brief is read, clear the earlier stages (sandbox disabled):
+Once the brief is read, clear the earlier stages, their escalated names included:
 `~/Sites/app-factory/factory/scripts/af_launch.sh reap <n> PLAN EXEC SETTLE`. A failure
 there is one line of output, not a stop.
 
@@ -276,9 +332,20 @@ there is one line of output, not a stop.
 - **Nits never earn a round.** Answer them in one batched reply with a disposition
   each. Never push for nits alone.
 - **Escalate before you reply.** A blocking finding the divergences list does not
-  cover is not a cheaper stage's call. Append it to the brief's `## Escalations`,
-  stop, and relaunch with `af_launch.sh settle <n> --pr <p> --opus`. A stage already
-  on the strong model judges the finding itself.
+  cover is not a cheaper stage's call. Append it to the brief's `## Escalations`, stop,
+  and relaunch one rung up: `~/Sites/app-factory/factory/scripts/af_launch.sh settle <n> --pr <p> --moonshot` or `--opus`.
+
+  | This stage is on | Escalate with |
+  |---|---|
+  | `deepseek` or `zai` | `--moonshot` |
+  | `moonshot` | `--opus` |
+  | `sonnet` | `--opus`, never `--moonshot`: the stage may carry production data |
+  | `default` (Opus) | nothing: judge it, which is what this stage is for |
+
+  Your rung is the one named by the last `## Escalations` entry, otherwise the brief's
+  *Model profile*. Each entry names the rung it went to (`→ moonshot`, `→ opus`), because
+  that line is how the next stage knows where it stands.
+
 - **A blocking round** means one commit fixing every blocking finding (or a reasoned
   rebuttal), then `pr_reply.sh <pr> --from replies.json`, then a re-trigger that
   captures the round boundary in the same command:
@@ -294,17 +361,145 @@ there is one line of output, not a stop.
 - **Exit** when CI is green, every rostered bot has reported or been noted absent, and
   no blocking finding is open. Confirm the CI status, the blocking findings fixed
   versus rebutted, the nits declined, and any absent bot.
-- **The merge is the user's call.** Nothing here merges an app PR on its own.
 
-**On merge confirmed.** Confirm the issue closed (`gh issue view <n> --json state`) and
-close it with a comment if `Closes #<n>` did not take. Remove the worktree with
-`git -C <repo> worktree remove <worktree>`, then run `rm -rf <repo>/.claude/briefs/<key>/`.
-This is the only place a worktree or a brief is removed. Pull `main`, delete the
-merged branch (`-D` after a squash merge), and confirm all of it in one short message.
+**Every message this session ends a turn on has the PR's full URL on its first line**
+(`gh pr view <pr> --json url -q .url`): the settled report, the two-round report, every
+`needs input:` and every escalation. A bare `#<n>` does not say which repo it belongs to.
 
-**Context hygiene.** The plan-to-execute and execute-to-settle handoffs are new
+**A settled PR merges itself only on a clean pass from a reviewer in the roster.** No
+repo has a reviewer today, so today **the merge is always the user's**: report the PR as
+settled and ask. When they say to merge it, or once a rostered reviewer has reported
+clean in the final round with CI green, no blocking finding open and no human comment
+waiting, run `gh pr merge <pr> --squash`. Pass neither `--admin` nor `--delete-branch`,
+which errors from a linked worktree after the merge has already succeeded. Verify that
+`gh pr view <pr> --json state,mergeCommit` reads `MERGED`, then run *On merge confirmed*.
+If GitHub refuses the merge, nothing merged. Name the cause from
+`gh pr view <pr> --json mergeStateStatus,reviewDecision,statusCheckRollup`. If a check is
+still running, wait and retry. Otherwise stop. Never offer an `--admin` line.
+
+**On merge confirmed.**
+
+A merge is not a release, so the merge does not close the issue. It hands the issue to the
+**QA stage**, a new session that waits until the change is live, checks it against the
+issue's acceptance criteria with the user, and closes it on their word.
+
+1. **Write `qa.md` in `<repo>/.claude/briefs/<key>/`**, from the issue and the merged PR
+   (`gh pr view <pr> --json number,url,mergeCommit`), never from memory. Skip this, and
+   the `--qa` flag below, when any `qa.md` already exists under
+   `<repo>/.claude/briefs/af-<n>+*/` (this was a QA fix, and the live QA session is
+   watching for it), for `no-issue` work, and where there is no QA stage (`factory` has no QA stage).
+
+   ```markdown
+   # QA brief — af-<n>
+
+   ## What shipped
+   Issue:     <full issue URL>
+   Repo:      <app>
+   Repo root: /Users/<you>/Sites/app-factory/<app>
+   PR:        <full PR URL>
+   Merge SHA: <the full 40-character SHA, from mergeCommit.oid>
+
+   ## Acceptance criteria — verbatim from the issue, or the brief's *Done means*
+   1. <criterion>
+
+   ## QA model
+   sonnet — <or opus, only when the user asked for Opus on this QA>
+
+   ## QA log
+   <appended by the QA session, one entry per round. Never overwrite.>
+   ```
+
+2. **Run the whole cleanup as one command** from the worktree:
+
+   ```sh
+   ~/Sites/app-factory/factory/scripts/af_launch.sh teardown <n> --pr <pr> --qa
+   ```
+
+   Use `no-issue` for `<n>` on untracked work. It refuses, removing nothing, unless GitHub
+   says the PR merged from this exact head and the tracked files are clean. Then it
+   fast-forwards the main checkout, launches QA, and removes the worktree and its local
+   branch. **Never run those steps yourself or hand them to the user**: a sandboxed
+   `git worktree remove` deletes the files and then fails, leaving a half-removed
+   worktree. If it exits non-zero, relay its output.
+3. Where there is no QA stage, close the issue here:
+   `gh issue close <n> --comment "<pr url>"`.
+4. Confirm in one short message: the PR URL, the worktree removed, `main` updated, and
+   the QA session's `<id> <name>` line.
+
+This trigger removes the **worktree**. The **briefs** stay until QA closes the issue, and
+teardown removes them itself when there is no QA. Nothing else removes either one.
+
+**On QA session started (`/af-qa <issue>`).**
+
+This session runs in the repo's **main checkout**, on Sonnet, or on Opus when `qa.md` says
+so. It works only from `qa.md`, the issue and the merged diff (`gh pr diff <pr>`).
+
+- **It never runs on a third-party model**, because it may read production data. Never
+  hand what it reads to a session on a third-party profile.
+- **The agent never writes to production.** Setup and teardown steps that write are the
+  user's. Write them out, explain them, and check the result read-only.
+- **Read the brief and its log first.** The brief is the one file matching
+  `.claude/briefs/af-<n>+*/qa.md`. A non-empty `## QA log` means this is a re-run:
+  resume at the last unfinished round. Then clear any dead QA session:
+  `~/Sites/app-factory/factory/scripts/af_launch.sh reap <n> QA`.
+- **Wait until it is live.** Poll in the background (Bash `run_in_background`, sandbox
+  disabled):
+
+  ```sh
+  start=$(date +%s); errs=0
+  while :; do
+    out="$(~/Sites/app-factory/factory/scripts/deploy_check.sh <app> <merge-sha>)"; rc=$?; echo "$out"
+    case "$rc" in 0|2) exit "$rc" ;; 3) errs=$((errs + 1)); [ "$errs" -ge 5 ] && exit 3 ;; *) errs=0 ;; esac
+    case "$out" in *" failed: "*) exit 4 ;; esac
+    [ $(( $(date +%s) - start )) -ge 10800 ] && exit 5
+    sleep 60
+  done
+  ```
+
+  - **0**: live. Go on.
+  - **2**: there is no deploy evidence for this change. Ask the user to confirm which
+    build or site has it. For an iOS app that is the build on their device or the simulator. Offer to build the merged `main` into the simulator with the app's Build command.
+  - **3**: a tooling error, five polls running. Tell the user. It is **never a pass**.
+  - **4**: the deploy failed. Tell the user at once, with the evidence line.
+  - **5**: not live after three hours. Tell the user, then start the loop again.
+
+  Once it is live, log the evidence, clear the earlier stages
+  (`~/Sites/app-factory/factory/scripts/af_launch.sh reap <n> PLAN EXEC SETTLE`), and tell the user QA is ready, with
+  PushNotification where it is available.
+- **Propose the mode in one line; the user may override it.** *Hands-on* is for anything
+  a person sees or does in the app or on the site. *Agent-verified* is for changes with no
+  visible surface, checked with read-only evidence and presented criterion by criterion.
+  Neither changes the model. Only when the user asks for Opus, log where QA stands, run
+  `~/Sites/app-factory/factory/scripts/af_launch.sh qa <n> --opus`, and stop.
+- **Hands-on steps come in three numbered blocks.** *Setup* says who runs each step.
+  *Checks* has one per criterion: the action, then the expected result. *Teardown*
+  reverses every setup step. Where a precondition cannot be determined from the diff and
+  the issue, write that it cannot. Never invent one.
+- **Classify each problem and propose; the user decides.** Log every round.
+  - *The steps were wrong*: revise them and continue.
+  - *A small defect* (one PR, no change to a criterion or the design): fix it under the
+    same issue, below.
+  - *Materially broken*: draft a new linked issue for the user to approve. The user alone
+    may still close this one, with that criterion recorded as **FAILED**.
+- **The fix loop.** From the main checkout, create
+  `.claude/worktrees/af-<n>+qa-fix-<k>` on a new branch `af-<n>/qa-fix-<k>` from
+  `origin/main`, with `<k>` one past the highest used in the briefs, the worktrees or on
+  `origin`. Write its `execute.md` with *Model profile* `sonnet`, Tier 0, and the failed
+  check with expected against observed. Delete the spent `execute.md` and `settle.md` in
+  the issue's other brief directories, or the launcher will find two and refuse. Run
+  `~/Sites/app-factory/factory/scripts/af_launch.sh execute <n>`. Watch for the fix's merge, pull `main`, run the live wait again on
+  the fix's SHA, and resume at the failed check.
+- **Close only when teardown is confirmed, every check passes and the user says so.**
+  `gh issue close <n>` with a comment holding the QA record: the PR and merge SHA, then
+  one line per criterion with its result and who or what checked it. An older PR may have
+  closed the issue at merge with a `Closes #<n>` line. Then post the record as a comment
+  instead, and reopen the issue if QA fails.
+- **Then clean up:** `rm -rf <repo>/.claude/briefs/af-<n>+*/`, reap
+  `PLAN EXEC SETTLE` once more, and confirm in one short message.
+
+**Context hygiene.** The handoffs between stages are new
 background sessions, so there is nothing to clear at those boundaries. At the end of
-a settle session, or after the merge cleanup, recommend `/clear` before the next
+a QA session, or of a settle session with no QA stage, recommend `/clear` before the next
 issue. `/clear` and `/compact` are CLI built-ins that no tool can invoke, so recommend
 them and never claim to have run one. Send high-volume reads (wide searches, build
 logs, crash logs) to a subagent rather than the main thread.
