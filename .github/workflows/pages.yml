@@ -21,8 +21,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: npx --yes html-validate@9 "*.html" "privacy/*.html"
-      - run: npx --yes prettier@3 --check "*.html" "privacy/*.html"
+      - run: npx --yes html-validate@9 "*.html" "privacy/*.html" "terms/*.html"
+      - run: npx --yes prettier@3 --check "*.html" "privacy/*.html" "terms/*.html"
 
   build:
     if: github.event_name != 'pull_request'
@@ -34,8 +34,9 @@ jobs:
         run: |
           mkdir _site
           cp index.html favicon.svg apple-touch-icon.png og-image.png _site/
-          mkdir _site/privacy
+          mkdir _site/privacy _site/terms
           cp privacy/index.html _site/privacy/
+          cp terms/index.html _site/terms/
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
